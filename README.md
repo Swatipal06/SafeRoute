@@ -75,11 +75,11 @@ Route Safety Score (0–100)
 Community Hazard Penalty
 ```
 
-The backend samples points along the route and evaluates the surrounding safety context before producing an aggregate score.
+The backend samples points along each candidate route, builds feature values for those points, obtains batch predictions from the Python Random Forest service, and aggregates the point predictions into a route score. Nearby community reports are handled as a separate route-level modifier.
 
 ### 📐 Safety Score Formula & Data Contribution
 
-The safety score engine evaluates road segments on a scale of **0 to 100**, where **100 represents the safest path**. The baseline evaluation uses a **Multi-Criteria Weighted Sum Formula** (which also serves as the ground-truth target function for training the Random Forest ML model in `server/ml/train.py`):
+The safety score engine evaluates road segments on a scale of **0 to 100**, where **100 represents the safest path**. The weighted formula below is used in `server/ml/train.py` to generate synthetic training targets (with added Gaussian noise). It is **not directly applied as the runtime route-scoring formula**. At runtime, the backend sends the five feature values to the trained Random Forest model, which predicts a score for each sampled route point. The route score is then aggregated from those predictions, with community-report penalties applied separately:
 
 ```text
 safety_score = (
@@ -98,14 +98,14 @@ All input features are normalized on a `0–100` scale:
 | Metric | Contribution (%) | Weight | Description |
 | :--- | :---: | :---: | :--- |
 | **Street Lighting Score** (`lighting_score`) | **30%** | `0.30` | Quality of street illumination derived from NASA GIBS night-light satellite tiles, OSM unlit street tags, and computer-vision brightness. (100 = brightly lit, 0 = dark). |
-| **Crowd Density Score** (`crowd_density_score`) | **25%** | `0.25` | "Eyes on the street" metric derived from POI density (commercial/retail open status based on time of day) and YOLOv8 crowd detections. (100 = active crowd, 0 = deserted). |
+| **Crowd Density Score** (`crowd_density_score`) | **25%** | `0.25` | A heuristic signal representing activity around the route. The CV prototype can estimate people and vehicle counts from bundled reference images; it is not a live crowd feed. (Higher values indicate more detected/estimated activity). |
 | **Crime Safety Index** (`100 - crime_incidence_score`) | **20%** | `0.20` | Historical localized crime rate indicator. Inverted (`100 - crime_score`) because lower crime incidence yields higher safety. |
-| **CCTV & Police Proximity** (`cctv_police_proximity_score`) | **15%** | `0.15` | Proximity to surveillance cameras, emergency help points, or police stations identified via OpenStreetMap. |
-| **Live Community Reports** (`live_community_report_score`) | **10%** | `0.10` | Real-time community hazard perception signals ("feels unsafe", "harassment", "unlit area"). |
+| **Police Proximity / Safety Infrastructure** (`cctv_police_proximity_score`) | **15%** | `0.15` | A feature representing proximity to mapped police infrastructure and related safety-zone signals. The current OSM query does not establish CCTV-camera coverage. |
+| **Community Report Signal** (`live_community_report_score`) | **10%** | `0.10` | A model input feature. Separately, nearby stored reports can contribute a route-level penalty after point predictions are aggregated. |
 
 #### Route-Level Modifiers & Penalties
 
-1. **Live Hazard Deduction**: For every active, verified community report within **500 meters** (`0.5 km`) of the route corridor, a direct penalty of **-5 points** is deducted from the final aggregated route score.
+1. **Community Report Deduction**: Nearby stored community reports within **500 meters** (`0.5 km`) of the route are considered for a separate route-level deduction of **5 points per unique report**. Reports do not currently have a verification-status field, so they should not be described as verified.
 2. **Bounds**: Scores are clamped between `0` and `100` and rounded to the nearest integer.
 
 ---
@@ -185,7 +185,7 @@ The pipeline extracts:
 * Detected vehicles
 * Scene-density information
 
-These signals can be blended with the geographic safety features used by the route-scoring engine.
+The endpoint returns brightness and YOLO-based person/vehicle detection metrics from a coordinate-hash-selected bundled reference image. It is a prototype signal source, not a live street-camera feed; whether its outputs are used for a given route point depends on the route-scoring integration.
 
 > **Current prototype limitation:** the computer-vision endpoint currently operates on bundled reference street images rather than live camera imagery.
 
@@ -243,7 +243,7 @@ SafeRoute provides an SOS workflow that:
 5. Notifies configured emergency contacts.
 6. Optionally sends SMS messages through Twilio.
 
-The SOS message can be generated using the LLM service with a deterministic fallback message when the AI service is unavailable.
+The SOS workflow can trigger notifications, including optional Twilio SMS. SMS delivery depends on Twilio configuration and provider success; an accepted SOS request should not be treated as confirmation that every contact received a message. The LLM service can generate message text, with a fallback when the AI service is unavailable.
 
 ---
 
